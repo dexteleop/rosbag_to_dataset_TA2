@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+// 通用消息头（protobuf 版）。
+// 对齐 common/msg/msg-cxx/Header.h 的 HeaderBase { uint64 time_us; uint64 sequence; }，
+// 字段编号/类型与 docs/control_gateway/cunning_cheetah/hybrid_cmd.proto 的 Header 相同，wire 等价。
+//
+// 语义（与 JointCmd.h 注释一致）：
+//   time_us  : CLOCK_MONOTONIC 微秒，由发布方在发布时打（Header::stamp()）
+//   sequence : 发布方每发一包 +1；不连续 = 丢包，回退 = 发布方重启
+//   转发上游数据时由发布方重打，不得照抄上游 Header
+// fixed64：编码长度固定 2×(1+8)=18B，与取值无关。
+package dexteleop.common.v1;
+
+message Header {
+  fixed64 time_us  = 1;
+  fixed64 sequence = 2;
+}

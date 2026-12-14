@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+// D 版远程语义信息 RemoteSemanticInfo：承载 Primary Client（当前为 VR）的语义打点，
+// 由 control_gateway 原样转发 tags[]，供 data_logger 录制及 AI 消费。
+//
+// 传输路径：VR 客户端 → QUIC → quic_gateway（零解析透传 RobotCmdInfo）
+//           → control_gateway（原样复制 RobotCmdInfo.tags[]，只生成外层 Header）
+//           → iceoryx2://control_gateway/remote_semantic_info（PubSubEvent）
+//           → data_logger；同时经 quic_gateway 转发给 AI
+// IPC 载荷 = 一条完整的 RemoteSemanticInfo（无外层头）。
+// 定义来源：S100_software 消息定义 msg.RemoteSemanticInfo（对应 manifest 的 format: "RemoteSemanticInfo"）。
+//
+// 设计原则：
+//   1. 承载 Primary Client 按键语义的打点（含采集、录制、控制请求和菜单）；不承载控制指令本身、
+//      不改变操作状态、不替代 orchestrator 录制启停。
+//   2. tags 带会话内唯一 tag_id，发送端可在后续包重复携带以抗丢包；control_gateway
+//      保留数组顺序、重复项及每项内容，不筛选、不去重；最终消费端可按 ID 做幂等处理。
+//   3. 外层 header 由 control_gateway 用自身时钟与发布序列生成；tag.time_us 保持 VR
+//      提供的事件时间，不补填或转换为网关时间。两者时钟域不同，不能直接相减。
+//   4. 消息不出现任何与具体硬件耦合的字段。
+//   5. label/value 只描述 VR 提供的语义，不代表控制权已切换。控制权归属由
+//      RobotCmdInfo.primary_client_control 与 S100 仲裁 FSM 决定，本消息不得作为切权依据。
+//      即使按压没有引起状态切换，打点也原样转发；不按控制 action 的处理结果筛选打点。
+//
+// 完整结构（括号内为 PB 字段号）：
+// RemoteSemanticInfo                                 package dexteleop.remote_semantic_info.v1
+// ├─ (1) header  dexteleop.common.v1.Header{time_us, sequence}
+// │        通用消息头，由发布方在发布时重打（见 header.proto）：
+// │        time_us  = CLOCK_MONOTONIC 微秒；sequence 每包 +1，不连续=丢包，回退=发布方重启。
+// │        转发上游数据时重打，不照抄上游 Header。
+// └─ (2) tags[]  RemoteSemanticTag
+//          ├─ (1) tag_id  uint64  会话内唯一；重发不变，供最终消费端幂等处理
+//          ├─ (2) time_us uint64  VR 事件发生时刻，微秒；不补填，0 不可当作有效事件时间
+//          ├─ (3) label   optional string  语义名称
+//          └─ (4) value   optional string  语义值
+//          label/value 的内容及存在性原样保留；空 tags 数组 = 本包无标注项。
+//
+// 兼容规则：header = 1 永不改动；只新增字段；删除字段写 reserved。
+package dexteleop.remote_semantic_info.v1;
+
+import "header.proto";
+
+// 单条语义标注；所有字段由 VR 提供，control_gateway 原样转发，不解析 label/value。
+// 语义名称和值由 VR 与消费端约定。
+// tag_id 会话内唯一，重传保持不变，供最终消费端幂等处理；不要求与控制事件 ID 相同。
+message RemoteSemanticTag {
+  uint64                 tag_id  = 1;  // 会话内唯一，重发时不变，转发端不去重
+  uint64                 time_us = 2;  // VR 事件发生时刻，与源端 RobotCmdInfo.header 同一时钟域；单位：微秒
+  optional string        label   = 3;  // 语义名称
+  optional string        value   = 4;  // 语义值
+}
+
+// 远程语义信息；一次发布可携带多条语义标注。
+message RemoteSemanticInfo {
+  dexteleop.common.v1.Header header = 1;  // 发布方重打的通用头，quic_gateway 侧原样透传的源端头不得照抄
+  repeated RemoteSemanticTag tags   = 2;  // 原样承接 RobotCmdInfo.tags[]；为空表示本包无标注项
+
+  // 3-10 reserved
+}

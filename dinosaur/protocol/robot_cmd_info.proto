@@ -1,0 +1,287 @@
+syntax = "proto3";
+
+// D 版统一遥操指令 RobotCmdInfo：统一承载 VR 与 SDK 两类来源的控制输入。
+//
+// 传输路径：VR/SDK 客户端 → QUIC → quic_gateway（零解析透传）
+//           → VR: iceoryx2://quic_gateway/teleop/cmd
+//             SDK/AI: iceoryx2://quic_gateway/ai/cmd（PubSubEvent，len_max=2048）
+//           → control_gateway / data_logger
+// IPC 载荷 = 一条完整的 RobotCmdInfo（无外层头）。
+// 定义来源：S100_software 消息定义 msg.RobotCmdInfo。
+//
+// 设计原则：
+//   1. 一条消息承载 VR 与 SDK 两类来源，以 source 区分；控制域语义、单位与坐标系统一，
+//      不携带来源特有数据（按键/摇杆/扳机/XR 追踪数据由客户端先行转换）。
+//   2. 子消息缺省 = 该域本帧无更新（保持上一状态，受超时保护）；
+//      子消息存在且 enable_mask 对应位=0 = 显式释放；对应位=1 时必须携带有效目标，否则整帧拒绝。
+//      存在任一控制域子消息时必须携带 enable_mask；对应位置 1 而子消息缺省、或预留位非 0，整帧拒绝。
+//   3. enable_mask 是操作员请求，不等于最终使能；HybridCmd.enable_mask 仍由 control_gateway 仲裁后决定。
+//   4. 同一帧左右臂目标必须同为 joints 或同为 ee_pose（HybridCmd 只有一个 space_flag），混用整帧拒绝。
+//   5. tags[] 由 VR 填写，control_gateway 按原顺序原样转发到 RemoteSemanticInfo.tags[]，
+//      不筛选、不去重、不修改或补填字段；重复发送的打点由最终消费端按 tag_id 做幂等处理。
+//   6. header 为源端（VR/SDK 客户端）打的时间与序号，quic_gateway 零解析透传不重打；
+//      control_gateway 以此做新鲜度、乱序与重放门控；HybridCmd.header 仍由 control_gateway 用自身单调时钟与发布序列重打。
+//   7. 消息不出现任何与具体硬件耦合的字段。
+//   8. primary_client_control 同时承载 Primary Client（当前为 VR）的持续状态与单次按压语义：
+//      状态只有 STOP/NONSTOP，不依赖 AI 是否在线；NONSTOP 不代表 VR 已取得机器人控制权。
+//      VR 先处理本次按压并更新自身状态，再将更新后的状态与事件放入同一帧，无需用户按第二次。
+//      S100 仅依据 primary_client_control 与自身 STOP/VR/AI 状态仲裁；tags[] 只打点，不作为切权依据。
+//   9. 所有位姿均为机器人本体坐标系（SHOULDER_BASE / ROBOT_BASE）；外部/XR 世界系到本体系的转换由客户端完成。
+//
+// 完整结构（括号内为 PB 字段号）：
+// RobotCmdInfo                                        package dexteleop.teleop_cmd.v1
+// ├─ (1)  header           Header{time_us, sequence}  源端打的时间和序号，quic_gateway 原样透传
+// ├─ (2)  source           TeleopSource        VR=1 / SDK=2，按 VR/AI 输入 URI 校验
+// ├─ (3)  enable_mask      optional uint32     控制域使能位图（值 ≤ 0x3F，varint 恒 1 字节）
+// │        bit0 左臂(joint1…joint7) / bit1 右臂(joint1…joint7) / bit2 底盘(vx,vy,wz)
+// │        bit3 升降(trigger) / bit4 左夹爪(closure|effort) / bit5 右夹爪(closure|effort)
+// │        bit6、bit7 预留须为 0；逐位说明见字段 3 注释与 TeleopEnableBit
+// ├─ (4)  left_arm         TeleopArm           使能位 bit0
+// ├─ (5)  right_arm        TeleopArm           使能位 bit1
+// │        └─ oneof target
+// │             ├─ (1) joints    TeleopJointTarget  position[]  单位 rad，关节空间
+// │             └─ (2) ee_pose   TeleopPose        任务空间
+// │                  ├─ (1) frame        TeleopFrame  SHOULDER_BASE / ROBOT_BASE（只能是本体坐标系）
+// │                  ├─ (2) position     float[]      单位 m
+// │                  └─ (3) orientation  float[]      qx, qy, qz, qw
+// ├─ (6)  left_gripper     TeleopGripper       使能位 bit4
+// ├─ (7)  right_gripper    TeleopGripper       使能位 bit5
+// │        ├─ oneof command
+// │        │    ├─ (1) closure  float  [0,1]  开合度，0 全开，1 全闭
+// │        │    └─ (2) effort   float  [0,1]  双向归一化力指令
+// │        └─ (3) max_torque_nm float  可选力矩上限
+// ├─ (8)  chassis          TeleopChassis       使能位 bit2
+// │        └─ oneof command
+// │             ├─ (1) velocity        TeleopTwist          {vx_m_s, vy_m_s, wz_rad_s}  物理速度
+// │             └─ (2) velocity_ratio  TeleopVelocityRatio  {vx/vy/wz_ratio ∈ [-1,1], high_speed}  归一化速度
+// ├─ (9)  lift             TeleopLift{(1) trigger ∈ [-1,1]，正值上升}  使能位 bit3
+// ├─ (10) primary_client_control PrimaryClientControl
+// │        ├─ (1) status    PrimaryClientStatus        STOP / NONSTOP，每帧携带更新后的状态
+// │        ├─ (2) action    PrimaryClientControlAction NONE / STOP / TAKEOVER / HANDOVER1 / HANDOVER2
+// │        └─ (3) event_id  uint64                     按压事件 ID，重传不变；无事件时为 0
+// ├─ (11) tags[]           RemoteSemanticTag（定义见 remote_semantic_info.proto，本消息不重复定义）
+// │        ├─ (1) tag_id   uint64  会话内唯一；重发不变，供最终消费端幂等处理
+// │        ├─ (2) time_us  uint64  VR 事件发生时刻，微秒；原样保留，不用转发时间补填
+// │        ├─ (3) label   optional string  语义名称
+// │        └─ (4) value   optional string  语义值；与 label 一起由 VR 提供，网关不解释
+// └─ (12–15) 预留：字段号 ≤ 15 时 tag 只占 1 字节，高频字段优先使用
+//
+// 演进规则：header = 1 永不改动；只新增字段；此后删除字段须写 reserved，不得复用字段号。
+//
+// 设计选型记录：
+//   · 使能集中在 RobotCmdInfo.enable_mask，子消息不各带 optional bool enabled：
+//     每个 optional bool 占 2B（false 也显式编码），位图固定 2B，全控制域帧省 10B。
+//   · 位姿/关节/底盘速度用 float32：源 Teleop_Command1 与落地 HybridCmd 均为 float，
+//     double 只是零扩展、不带来额外精度（每臂位姿多花 28B，两臂 56B/帧）。
+//   · 当前线上尺寸：全控制域（ee_pose + 夹爪 + 底盘 + 升降）144B；双臂关节 96B；六域全释放 40B。
+package dexteleop.teleop_cmd.v1;
+
+import "header.proto";
+import "remote_semantic_info.proto";
+
+// 指令来源；由 control_gateway 按输入 URI 校验，不匹配则整帧拒绝：
+// iceoryx2://quic_gateway/teleop/cmd 只接受 VR；iceoryx2://quic_gateway/ai/cmd 只接受 SDK。
+// 双会话共用的 SessionConfig.client_type 不用于此校验；quic_gateway 不解析或改写 source。
+enum TeleopSource {
+  TELEOP_SOURCE_UNSPECIFIED = 0;  // 拒绝
+  TELEOP_SOURCE_VR          = 1;  // VR 来源，对应 teleop/cmd 输入
+  TELEOP_SOURCE_SDK         = 2;  // SDK/AI 来源，对应 ai/cmd 输入
+}
+
+// 位姿参考系；仅允许机器人本体坐标系，外部/XR 坐标系不得出现在本消息中。
+enum TeleopFrame {
+  TELEOP_FRAME_UNSPECIFIED   = 0;  // 拒绝
+  TELEOP_FRAME_SHOULDER_BASE = 1;  // 对应臂肩部基座系，m；数值对齐 RobotStateFrame
+  TELEOP_FRAME_ROBOT_BASE    = 2;  // 机器人基座系，m；数值对齐 RobotStateFrame
+}
+
+// Primary Client 的本地状态；不表达 S100 的实际控制权，也不依赖 AI 是否存在。
+enum PrimaryClientStatus {
+  PRIMARY_CLIENT_STATUS_STOP    = 0;
+  PRIMARY_CLIENT_STATUS_NONSTOP = 1;
+}
+
+// 按压语义与按键固定一一映射，不随客户端状态或 S100 控制权改变。
+// 持续按住不产生新事件；HANDOVER1/2 分别保留两个按键语义，均请求进入 AI 控制。
+enum PrimaryClientControlAction {
+  PRIMARY_CLIENT_CONTROL_ACTION_NONE      = 0;  // 无按压事件，只有持续状态
+  PRIMARY_CLIENT_CONTROL_ACTION_STOP      = 1;  // B：停止
+  PRIMARY_CLIENT_CONTROL_ACTION_TAKEOVER  = 2;  // A：Primary Client 接管控制权
+  PRIMARY_CLIENT_CONTROL_ACTION_HANDOVER1 = 3;  // 左握把：Primary Client 交出控制权 1
+  PRIMARY_CLIENT_CONTROL_ACTION_HANDOVER2 = 4;  // 右握把：Primary Client 交出控制权 2
+}
+
+// Primary Client 状态与控制事件。仅 VR 来源填写；SDK/AI 不填写此消息，不参与控制权切换。
+// VR 每帧都携带 status，包括无按键与 STOP 时；NONSTOP 时可继续发送遥操目标，
+// 目标能否执行仍由 S100 实际控制态决定，AI 控制态不会放行 VR 的运动目标。
+//
+// VR 本地转移（先更新 status，再发送本次 action）：
+//   任意状态 + B                         -> STOP    + STOP
+//   STOP     + A / 左握把 / 右握把       -> NONSTOP + TAKEOVER / HANDOVER1 / HANDOVER2
+//   NONSTOP  + A / 左握把 / 右握把       -> NONSTOP + TAKEOVER / HANDOVER1 / HANDOVER2
+//   无按压                              -> 当前状态 + NONE
+// 按键语义不代表切换已生效；菜单等其他按键仅记入 tags[]，不改变本地状态。
+//
+// S100 仲裁（仅生命周期 ACTIVE 时有效，且仍须通过来源、顺序、新鲜度等校验）：
+//   任意控制态 + status=STOP 或 action=STOP -> STOP（停止优先）
+//   STOP + NONSTOP + 新 TAKEOVER           -> VR
+//   STOP + NONSTOP + 新 HANDOVER1/2        -> AI
+//   STOP + NONSTOP + NONE / 已处理事件     -> STOP（持续状态不能单独授权）
+//   VR   + NONSTOP + TAKEOVER/HANDOVER1/2  -> VR
+//   AI   + NONSTOP + TAKEOVER/HANDOVER1/2  -> AI
+//   VR/AI + NONSTOP + NONE                -> 保持当前控制态
+// 切换控制权必须先进入 STOP；收到 status=STOP 时，即使携带 TAKEOVER/HANDOVER 也不授权。
+// STOP -> VR 不以双臂对齐为门槛；未对齐提示由 VR 在发送事件前非阻塞显示。
+// primary_client_control 或其 status 缺失、枚举值未知时不得据此授予控制权。
+//
+// 重传只重复 action/event_id，status 始终反映当前本地状态，不回放旧状态。
+// 新按压发生后停止重传更早的控制事件；对应 tags[] 打点仍可独立重传。
+// S100 对每个事件至多处理一次，包括在 VR/AI 态未引起切换的事件；旧事件不可在后来
+// 进入 STOP 后再次用于授权。去重不能跳过持续 status=STOP 的处理。
+// 同帧多个控制键：STOP 优先；多个不同非 STOP 请求视为冲突，不发控制事件（action=NONE），
+// 各次按压仍分别写入 tags[]，不得依靠 tags 数组顺序选择控制权。
+message PrimaryClientControl {
+  optional PrimaryClientStatus status   = 1;  // VR 必填；optional 用于区分显式 STOP 与缺失
+  PrimaryClientControlAction   action   = 2;  // 本帧不携带事件时填 NONE；重传仍填原语义
+  uint64                       event_id = 3;  // 有事件时非 0、会话内唯一；重传不变，下一次按压使用新 ID
+  // action=NONE 时 event_id=0；VR 可将同一次按压的 event_id 与打点 tag_id 设为相同值，便于关联。
+  // ControlGateway 不要求两者相同，也不校验关联关系，不据此生成、修改或过滤 tags[]；
+  // primary_client_control 的控制事件去重与 tags[] 的打点原样透传相互独立。
+}
+
+// 标注项复用 remote_semantic_info.proto 的 RemoteSemanticTag。
+// label/value 由 VR 描述语义；不携带 type 字段，也不要求与控制 action 枚举对应。
+
+// 任务空间目标位姿（本体坐标系）。
+message TeleopPose {
+  TeleopFrame    frame       = 1;  // 本体坐标系
+  repeated float position    = 2;  // [x, y, z]，m；存在时长度必须为 3
+  repeated float orientation = 3;  // [qx, qy, qz, qw] 单位四元数；存在时长度必须为 4
+  // 精度说明：用 float（32 位）而非 double。整条链路的源与落地都是 float32 —
+  //   · VR 源 Teleop_Command1.headset_pose / *_aim_pose 为 repeated float；
+  //   · 最终落地 HybridCmd.left_arm / right_arm 为 repeated float；
+  //   · 中间 vr_translator 亦显式 static_cast<float>。
+  // double 只是把源 float32 零扩展，不带来任何额外精度，每臂白花 28B（位姿 56B/帧）。
+  // control_gateway 内部 teleop::Input::target 仍为 std::array<double,7>，读取时隐式提升，精度不变。
+}
+
+// 关节空间目标：完整有序向量 joint1 ... joint7，rad；不得只填单个关节。
+message TeleopJointTarget {
+  repeated float position = 1;  // 完整有序向量 joint1 ... joint7，rad；精度理由同 TeleopPose
+}
+
+// 单臂控制目标；使能请求见 RobotCmdInfo.enable_mask（bit0 左臂 / bit1 右臂）。
+// 使能位=1 时必须携带有效目标；使能位=0 = 释放（C 版 arm_control_paused=1）。
+message TeleopArm {
+  oneof target {
+    TeleopJointTarget joints  = 1;  // 关节空间；对应 left_arm/right_arm
+    TeleopPose        ee_pose = 2;  // 任务空间；对应 left_ee_pose/right_ee_pose
+  }
+}
+
+// 夹爪控制目标；使能请求见 RobotCmdInfo.enable_mask（bit4 左夹爪 / bit5 右夹爪）。
+message TeleopGripper {
+  oneof command {
+    float closure = 1;  // 开合度，[0,1]，0=全开 1=全闭；越界钳位
+    float effort  = 2;  // 双向归一化力指令，[0,1]；按 gripper_zero_effort 拆分张开/夹紧
+  }
+  optional float max_torque_nm = 3;  // 可选力矩上限，Nm → HybridCmd.gripper_max_torque；缺省用配置值
+}
+
+// 底盘物理速度。
+message TeleopTwist {
+  float vx_m_s   = 1;  // 向前为正
+  float vy_m_s   = 2;  // 向右为正（沿用二开约定）
+  float wz_rad_s = 3;  // 逆时针为正
+  // 精度说明：与 TeleopVelocityRatio 及落地 HybridCmd.chassis_vel（repeated float）一致，
+  // float32 对 ±1 m/s 量级仍有 ≈1e-7 相对精度（≈0.1 µm/s），远超底盘控制精度。
+}
+
+// 底盘归一化速度，与输入设备无关。
+message TeleopVelocityRatio {
+  float vx_ratio   = 1;  // [-1, 1]，向前为正；control_gateway 按 deadzone/gain 换算为 m/s
+  float vy_ratio   = 2;  // [-1, 1]，向右为正
+  float wz_ratio   = 3;  // [-1, 1]，逆时针为正
+  bool  high_speed = 4;  // true 使用高速档增益（chassis_vel_gain_boost）
+}
+
+// 底盘控制目标；使能请求见 RobotCmdInfo.enable_mask（bit2）。
+message TeleopChassis {
+  oneof command {
+    TeleopTwist         velocity       = 1;  // 物理速度
+    TeleopVelocityRatio velocity_ratio = 2;  // 归一化速度
+  }
+}
+
+// 升降控制目标；使能请求见 RobotCmdInfo.enable_mask（bit3）。
+message TeleopLift {
+  optional float trigger = 1;  // 归一化升降速度 [-1, 1]，正值上升，对齐 HybridCmd TASK lift_vel；越界钳位
+}
+
+// RobotCmdInfo.enable_mask 位定义（仅文档 / 生成常量用，线上字段类型为 uint32）。
+// 位序为操作员视角（左/右），与 HybridCmd.enable_mask 的 TASK/JOINT 位序无关，由 control_gateway 映射。
+// 一个位对应一个完整控制域（整条臂 7 轴 / 整个夹爪 / 底盘 3 自由度 / 升降 1 轴），不按单个关节拆分。
+enum TeleopEnableBit {
+  TELEOP_ENABLE_NONE          = 0;
+  TELEOP_ENABLE_LEFT_ARM      = 0x01;  // bit0 → left_arm(4)：左臂 joint1…joint7（joints）或末端位姿（ee_pose）
+  TELEOP_ENABLE_RIGHT_ARM     = 0x02;  // bit1 → right_arm(5)：右臂 joint1…joint7（joints）或末端位姿（ee_pose）
+  TELEOP_ENABLE_CHASSIS       = 0x04;  // bit2 → chassis(8)：vx/vy/wz 或 vx/vy/wz_ratio + high_speed
+  TELEOP_ENABLE_LIFT          = 0x08;  // bit3 → lift(9)：trigger，单轴
+  TELEOP_ENABLE_LEFT_GRIPPER  = 0x10;  // bit4 → left_gripper(6)：closure 或 effort
+  TELEOP_ENABLE_RIGHT_GRIPPER = 0x20;  // bit5 → right_gripper(7)：closure 或 effort
+  // bit6、bit7 预留，必须为 0；保持值 ≤ 0x7F 以确保 varint 只占 1 字节。
+}
+
+// D 版统一遥操输入指令（统一 VR 端与 SDK 端控制指令）。
+message RobotCmdInfo {
+  dexteleop.common.v1.Header header = 1;  // 源端发布时间与序号，quic_gateway 原样透传
+  TeleopSource               source = 2;  // VR=1 / SDK=2，按 VR/AI 输入 URI 校验
+
+  // 控制域使能位图，位定义见 TeleopEnableBit。
+  // 每一位对应一个完整控制域（整条臂 / 整个夹爪 / 整个底盘 / 整个升降轴），不能按单个关节使能；
+  // 位序为操作员视角（左/右），与 HybridCmd.enable_mask 的 TASK/JOINT 位序不同，由 control_gateway 映射。
+  //
+  //   bit  掩码  控制域（字段号）         覆盖的关节 / 轴与目标量                         → HybridCmd.enable_mask
+  //   ───  ────  ────────────────────  ──────────────────────────────────────────────  ─────────────────────
+  //   0    0x01  左臂 left_arm(4)        左臂全部 7 个关节，作为整体：                     TASK bit0 / JOINT bit1
+  //                                        joints  模式：position[0..6] = 左臂 joint1…joint7，rad
+  //                                        ee_pose 模式：左臂末端 [x,y,z] m + [qx,qy,qz,qw]
+  //   1    0x02  右臂 right_arm(5)       右臂全部 7 个关节，作为整体：                     TASK bit1 / JOINT bit0
+  //                                        joints  模式：position[0..6] = 右臂 joint1…joint7，rad
+  //                                        ee_pose 模式：右臂末端 [x,y,z] m + [qx,qy,qz,qw]
+  //   2    0x04  底盘 chassis(8)         底盘平面 3 自由度：vx（前+）、vy（右+）、wz（逆时针+）；TASK/JOINT bit2
+  //                                        velocity 为 m/s、rad/s；velocity_ratio 为 [-1,1] + high_speed
+  //   3    0x08  升降 lift(9)            升降单轴：trigger ∈ [-1,1]，正值上升               TASK/JOINT bit3
+  //   4    0x10  左夹爪 left_gripper(6)  左夹爪开合单轴：closure 或 effort ∈ [0,1]，      TASK bit4 / JOINT bit5
+  //                                        可附带 max_torque_nm
+  //   5    0x20  右夹爪 right_gripper(7) 右夹爪开合单轴：closure 或 effort ∈ [0,1]，      TASK bit5 / JOINT bit4
+  //                                        可附带 max_torque_nm
+  //   6    0x40  预留                    —，必须为 0，否则整帧拒绝                         —
+  //   7    0x80  预留                    —，必须为 0；值 ≥ 0x80 时 varint 会变成 2 字节      —
+  //
+  // 常用组合：0x03 = 双臂；0x33 = 双臂 + 双夹爪；0x3F = 六域全使能；0x00 = 在场的域全部显式释放。
+  // 约束：同帧左右臂（bit0/bit1 同时置 1）必须同为 joints 或同为 ee_pose；
+  //       joints 模式下不得同时使能底盘（bit2）或升降（bit3）（HybridCmd JOINT 帧无法承载）。
+  //
+  // · 子消息存在 + 对应位=1：使能请求，必须携带有效目标；
+  // · 子消息存在 + 对应位=0：显式释放（目标须缺省或全零）；
+  // · 子消息缺省：该域本帧无更新，对应位必须为 0，否则整帧拒绝；
+  // · 存在任一控制域子消息时必须携带本字段（optional 区分"全部释放=0"与"缺失"），预留位非 0 整帧拒绝。
+  // 线上恒为 2B：tag 0x18（字段 3、varint）1B + 值 ≤ 0x3F 的 varint 1B。
+  optional uint32 enable_mask = 3;
+
+  optional TeleopArm     left_arm      = 4;  // left_arm(joints) 或 left_ee_pose(ee_pose)
+  optional TeleopArm     right_arm     = 5;  // right_arm(joints) 或 right_ee_pose(ee_pose)
+  optional TeleopGripper left_gripper  = 6;
+  optional TeleopGripper right_gripper = 7;
+  optional TeleopChassis chassis       = 8;
+  optional TeleopLift    lift          = 9;
+
+  PrimaryClientControl primary_client_control = 10;  // VR 持续状态 + 按压语义；控制权由 S100 仲裁
+
+  // VR 打点数组（含菜单）；按原顺序原样转发至 RemoteSemanticInfo.tags[]，不参与控制权仲裁。
+  // 保留 tag_id/time_us/label/value 及 optional 字段的存在性；不补填、过滤或去重。
+  repeated dexteleop.remote_semantic_info.v1.RemoteSemanticTag tags = 11;
+
+  // 12-15 预留（tag 1 字节区间）
+}

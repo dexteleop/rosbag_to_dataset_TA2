@@ -21,6 +21,7 @@ A toolkit for converting ROS2 bag files (`.db3` / `.mcap`) into LeRobot v2.1 dat
   - [Scenario 1: Convert to LeRobot Format](#scenario-1-convert-to-lerobot-format)
   - [Scenario 2: Convert to HDF5 Format](#scenario-2-convert-to-hdf5-format)
   - [Scenario 3: Build TFDS RLDS Dataset for OpenVLA](#scenario-3-build-tfds-rlds-dataset-for-openvla)
+  - [Scenario 4: Convert Dinosaur (D-series) Raw MCAP to LeRobot](#scenario-4-convert-dinosaur-d-series-raw-mcap-to-lerobot)
 - [Dataset Visualization with URDF](#-dataset-visualization-with-urdf)
 - [Additional Tools](#️-additional-tools)
   - [Merge Multiple Datasets](#merge-multiple-datasets)
@@ -87,6 +88,8 @@ cd ..
 > The URDF-enabled visualizer resolves the `urdf-loaders/` assets relative to this repository checkout, so lerobot must be installed in editable mode (`pip install -e .`).
 
 ## 📦 Input Bag Format (db3 / mcap)
+
+> For raw Dinosaur (D-series) `.mcap` recordings without ROS2 or `metadata.yaml`, see [Scenario 4](#scenario-4-convert-dinosaur-d-series-raw-mcap-to-lerobot). The format below applies to the ROS2 converters.
 
 All converters accept both rosbag2 storage formats and pick the storage plugin automatically from the file extension — no flag is needed:
 
@@ -301,6 +304,49 @@ python scripts/convert_rosbag_to_rlds.py \
   --task "task description"
 ```
 
+### Scenario 4: Convert Dinosaur (D-series) Raw MCAP to LeRobot
+
+**Use case**: Convert raw D-series `.mcap` recordings directly to LeRobot v2.1 without ROS2 or `metadata.yaml`. Supports X/Y episode markers (with 3× Y failed-episode discard) and `--whole_bag` mode.
+
+**Module**: `python -m dinosaur.convert` (run from the repository root; verify output with `python -m dinosaur.verify`)
+
+Outputs the same 76-dim `observation.state`/`action` layout (with dim 72 storing the lift motor angle in radians), GOP = 1 HEVC videos, and episode provenance/calibration metadata as Scenario 1.
+
+```bash
+conda activate rosbag2lerobot
+unset PYTHONPATH
+
+# Convert raw D-series MCAPs
+python -m dinosaur.convert \
+  --input_directory ./data/dinosaur \
+  --multibag \
+  --output_dir ./output/dinosaur_dataset \
+  --fps 45 \
+  --task "Teleoperated manipulation"
+
+# Verify generated dataset
+python -m dinosaur.verify ./output/dinosaur_dataset
+```
+
+**Parameters**:
+- `--input_directory`: Single `.mcap` file or directory containing MCAP recordings
+- `--output_dir`: Output dataset directory (must not already exist)
+- `--repo_id`: (Optional) Dataset repo ID recorded in metadata (default: `local/<output_dir name>`)
+- `--fps`: Target frame rate (default: 45)
+- `--task`: Default task description
+- `--task_map`: (Optional) JSON file mapping recording names (folder name, stem, or filename) to per-bag task descriptions
+- `--multibag`: (Optional) Recursively discover `.mcap` files under `--input_directory`
+- `--whole_bag`: (Optional) Treat each bag's usable span as one continuous episode (no X/Y markers needed)
+- `--head_resolution`: (Optional) Head camera video size `WIDTHxHEIGHT` (default: `1920x960`); `source` keeps original size
+- `--wrist_resolution`: (Optional) Wrist camera video size `WIDTHxHEIGHT` (default: `source`, 2560x800)
+- `--crf`: (Optional) Encoder quality — constant QP on GPU / CRF on CPU (default: 28)
+- `--nvenc_preset`: (Optional) NVENC encoder preset (default: `p5`)
+- `--nvenc_sessions`: (Optional) Max concurrent GPU encode sessions (default: 7)
+- `--no_cpu_fallback`: (Optional) Fail instead of falling back to CPU encoding when GPU encode fails
+- `--strict`: (Optional) Abort on the first invalid bag or episode instead of skipping
+- `--max_episodes`: (Optional) Stop after N episodes
+- `--verbose`: (Optional) Enable debug logging
+
 ## 🤖 Dataset Visualization with URDF
 
 `lerobot/src/lerobot/scripts/visualize_dataset_html_urdf.py` extends the stock LeRobot HTML visualizer with a 3D URDF robot panel (rendered with the bundled [urdf-loaders](https://github.com/gkjohnson/urdf-loaders) library) that animates in sync with video playback and the timeline slider.
@@ -435,13 +481,18 @@ python scripts/confirm_and_delete_episodes.py --dataset /path/to/dataset
 3. Run `unset PYTHONPATH` to avoid conflicts with system Python packages
 4. First run may take longer due to dependency downloads
 5. Converter output is automatically written to `.log` files under `scripts/logs/`; the terminal shows only the process ID and ROS2 system output
-6. Episodes shorter than 30 frames are silently discarded by all converters
+6. X/Y-segmented episodes shorter than 30 frames are silently discarded
 7. Bags recorded with file splitting (multiple `.db3`/`.mcap` segments under one `metadata.yaml`) should be converted as a single bag folder
 
 ## 📁 Project Structure
 
 ```
 rosbag_to_dataset_TA2/
+├── dinosaur/                           # Standalone Dinosaur (D-series) raw MCAP → LeRobot v2.1
+│   ├── convert.py                      # Raw MCAP conversion CLI
+│   ├── verify.py                       # Dataset verifier
+│   ├── reader.py                       # Payload parsing and X/Y segmentation
+│   └── video.py                        # All-IDR HEVC encoding and resizing
 ├── scripts/
 │   ├── convert_rosbag_to_lerobot.py    # Rosbags with X/Y markers → LeRobot dataset
 │   ├── convert_rosbag_to_hdf5.py       # Rosbags with X/Y markers → per-episode HDF5 (JPEG frames)
